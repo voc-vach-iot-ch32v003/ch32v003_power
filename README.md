@@ -53,6 +53,13 @@ Các macro sau có giá trị mặc định, ghi đè được trong `include/sy
 
 > ⚠️ **Chân đánh thức:** mỗi số chân 0–7 chỉ dùng được cho một Port (VD: PC3 và PD3 dùng chung đường EXTI3). Thư viện tự bật điện trở kéo nội ngược chiều sườn: `FALLING` bật Pull-up, `RISING` / `CHANGE` bật Pull-down.
 >
+> ⚠️ **Chân đánh thức bị giữ ở mức kích hoạt sẽ tốn dòng qua trở kéo nội:** VD chân `RISING` nối cứng lên 3.3V (công tắc/phao đóng lâu) thì Pull-down nội (~45kΩ) ăn ~73µA suốt lúc ngủ (đo trên mạch phao: 113µA → 44µA sau khi sửa). Chân đó đã được công tắc giữ mức nên không cần trở kéo: trước mỗi lần ngủ trả chân đang ở mức kích hoạt về `INPUT`, chân còn lại giữ trở kéo nội. Đừng bỏ trở kéo nội ở chân đang nghỉ: chân thả nổi bắt nhiễu, chip thức liên tục.
+>
+> ```c
+> pinMode(PIN_WAKE, digitalRead(PIN_WAKE) == HIGH ? INPUT : INPUT_PULLDOWN); // chân RISING
+> powerStandby();
+> ```
+>
 > ⚠️ **SysTick dừng trong lúc ngủ:** `millis()` / `micros()` không tính phần thời gian ngủ.
 >
 > ⚠️ **Chân không dùng phải đặt `ANALOG` trước khi ngủ**, đừng để Input thả nổi: chân trôi ở mức lưng chừng làm bộ đệm ngõ vào CMOS dẫn xuyên. Dòng tăng bao nhiêu tùy mạch (lần đo đầu trên J4M6 ra hàng chục µA). Thư viện không tự đổi chân (để không làm mất trạng thái output của chương trình).
