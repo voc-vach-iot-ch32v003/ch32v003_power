@@ -14,11 +14,17 @@
 // Cửa sổ so sánh AWU 6 bit: chu kỳ = (AWUWR + 1) * hệ số chia / LSI
 #define POWER_AWU_WINDOW_MAX 63U
 #define POWER_AWU_PRESCALER_COUNT 14U
+#define POWER_AWU_PRESCALER_MAX 61440UL
 
+// Số nhịp LSI của một lần hẹn giờ dài nhất (64 * 61440 = 3932160, ~30.7s ở 128kHz)
+#define POWER_AWU_MAX_TICKS ((POWER_AWU_WINDOW_MAX + 1UL) * POWER_AWU_PRESCALER_MAX)
+
+#if POWER_ENABLE_TIMER
 // Mã AWUPSC 0x2..0xF tương ứng hệ số chia 2, 4, ..., 4096, 10240, 61440
 static const uint16_t awuPrescalers[POWER_AWU_PRESCALER_COUNT] = {
-    2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 10240, 61440
+    2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 10240, POWER_AWU_PRESCALER_MAX
 };
+#endif
 
 /**
  * @brief Một lần hẹn giờ AWU đã tính sẵn: mã hệ số chia + giá trị cửa sổ.
@@ -47,6 +53,8 @@ static PowerWakeupState_t wakeupState = {.rest = {0, 0xFF}};
 // TÍNH THỜI GIAN HẸN GIỜ AWU (chạy lúc cấu hình, clock đầy đủ)
 // ============================================================================
 
+#if POWER_ENABLE_TIMER
+
 // Chọn hệ số chia nhỏ nhất đủ chứa số nhịp LSI yêu cầu -> độ phân giải tốt nhất, không bao giờ ngủ thiếu
 static PowerAwuSetting_t powerCalculateAwu(const uint32_t ticks)
 {
@@ -63,15 +71,67 @@ static PowerAwuSetting_t powerCalculateAwu(const uint32_t ticks)
     return longest;
 }
 
+/*
+ * Tách ticks = ceil(timeoutMs * LSI / 1000) thành fullChunks lần dài nhất + restTicks, chỉ dùng phép tính 32 bit
+ * (CH32V003 là RV32EC, không có lệnh chia: phép chia 64 bit kéo __udivdi3/__umoddi3 ~2.3KB flash).
+ */
+#if (POWER_LSI_FREQUENCY_HZ % 1000UL == 0) && (POWER_AWU_MAX_TICKS % (POWER_LSI_FREQUENCY_HZ / 1000UL) == 0)
+// LSI là số nguyên nhịp/ms (mặc định 128kHz) và một lần dài nhất là số nguyên ms (30720ms): chia thẳng theo ms
+#define POWER_LSI_TICKS_PER_MS (POWER_LSI_FREQUENCY_HZ / 1000UL)
+#define POWER_AWU_MAX_MS (POWER_AWU_MAX_TICKS / POWER_LSI_TICKS_PER_MS)
+
+static uint32_t powerSplitTicks(const uint32_t timeoutMs, uint32_t* restTicks)
+{
+    *restTicks = (timeoutMs % POWER_AWU_MAX_MS) * POWER_LSI_TICKS_PER_MS;
+    return timeoutMs / POWER_AWU_MAX_MS;
+}
+#else
+// LSI hiệu chỉnh lẻ (VD 112345Hz): timeoutMs = q * 1000 + r -> ticks = q * LSI + ceil(r * LSI / 1000).
+// q * LSI có thể vượt 32 bit nên nhân dần từng bit của q, giữ thương/dư theo POWER_AWU_MAX_TICKS (chỉ cộng, dịch, so sánh)
+_Static_assert(POWER_LSI_FREQUENCY_HZ < POWER_AWU_MAX_TICKS, "POWER_LSI_FREQUENCY_HZ phải nhỏ hơn 3932160");
+
+static uint32_t powerSplitTicks(const uint32_t timeoutMs, uint32_t* restTicks)
+{
+    const uint32_t q = timeoutMs / 1000U;
+    const uint32_t r = timeoutMs % 1000U;
+    uint32_t chunks = 0;
+    uint32_t rest = 0; // Luôn < POWER_AWU_MAX_TICKS
+    for (int8_t bit = 31; bit >= 0; bit--)
+    {
+        chunks <<= 1;
+        rest <<= 1;
+        if (rest >= POWER_AWU_MAX_TICKS)
+        {
+            rest -= POWER_AWU_MAX_TICKS;
+            chunks++;
+        }
+        if ((q >> bit) & 1U)
+        {
+            rest += POWER_LSI_FREQUENCY_HZ;
+            if (rest >= POWER_AWU_MAX_TICKS)
+            {
+                rest -= POWER_AWU_MAX_TICKS;
+                chunks++;
+            }
+        }
+    }
+    rest += (r * POWER_LSI_FREQUENCY_HZ + 999U) / 1000U; // <= LSI < POWER_AWU_MAX_TICKS
+    if (rest >= POWER_AWU_MAX_TICKS)
+    {
+        rest -= POWER_AWU_MAX_TICKS;
+        chunks++;
+    }
+    *restTicks = rest;
+    return chunks;
+}
+#endif
+
 static void powerPrepareTimer(const uint32_t timeoutMs)
 {
-    const uint32_t maxTicks = (POWER_AWU_WINDOW_MAX + 1) * (uint32_t)awuPrescalers[POWER_AWU_PRESCALER_COUNT - 1];
-    const uint64_t ticks = ((uint64_t)timeoutMs * POWER_LSI_FREQUENCY_HZ + 999) / 1000;
-
-    wakeupState.fullChunks = (uint32_t)(ticks / maxTicks);
-    wakeupState.full = powerCalculateAwu(maxTicks);
+    uint32_t restTicks;
+    wakeupState.fullChunks = powerSplitTicks(timeoutMs, &restTicks);
+    wakeupState.full = powerCalculateAwu(POWER_AWU_MAX_TICKS);
     wakeupState.rest.window = 0xFF;
-    const uint32_t restTicks = (uint32_t)(ticks % maxTicks);
     if (restTicks)
     {
         wakeupState.rest = powerCalculateAwu(restTicks);
@@ -88,6 +148,13 @@ static uint8_t powerTimerEnabled(void)
 {
     return wakeupState.fullChunks || wakeupState.rest.window != 0xFF;
 }
+
+#else
+
+// POWER_ENABLE_TIMER = 0: bỏ hẳn phần hẹn giờ, timeoutMs bị bỏ qua (chỉ thức bằng chân)
+#define powerTimerEnabled() 0
+
+#endif // POWER_ENABLE_TIMER
 
 // ============================================================================
 // CẤU HÌNH NGUỒN ĐÁNH THỨC
@@ -135,17 +202,20 @@ void powerConfigureWakeup(const POWER_WakeupConfiguration_t* config)
         wakeupState.pinLines |= mask;
     }
 
+#if POWER_ENABLE_TIMER
     // 3. Hẹn giờ: tính sẵn cấu hình AWU, bật LSI
     if (config->timeoutMs)
     {
         powerPrepareTimer(config->timeoutMs);
     }
+#endif
 }
 
 // ============================================================================
 // VÀO / RA CHẾ ĐỘ NGỦ
 // ============================================================================
 
+#if POWER_ENABLE_TIMER
 // Chờ một lần hẹn giờ AWU. Trả về 1 nếu bị chân đánh thức cắt ngang
 static uint8_t powerWaitTimer(const PowerAwuSetting_t setting)
 {
@@ -160,6 +230,7 @@ static uint8_t powerWaitTimer(const PowerAwuSetting_t setting)
     __WFE();
     return (EXTI->INTFR & wakeupState.pinLines) != 0;
 }
+#endif
 
 static void powerWaitForWakeup(void)
 {
@@ -173,6 +244,7 @@ static void powerWaitForWakeup(void)
         return;
     }
 
+#if POWER_ENABLE_TIMER
     uint8_t interrupted = 0;
     for (uint32_t i = 0; i < wakeupState.fullChunks && !interrupted; i++)
     {
@@ -186,6 +258,7 @@ static void powerWaitForWakeup(void)
     PWR->AWUCSR &= ~PWR_AWUCSR_AWUEN;
     EXTI->EVENR &= ~POWER_EXTI_LINE_AWU;
     EXTI->FTENR &= ~POWER_EXTI_LINE_AWU;
+#endif
 }
 
 #if POWER_SLEEP_DISABLE_SWD

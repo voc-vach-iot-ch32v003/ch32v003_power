@@ -22,7 +22,7 @@ Thư viện quản lý năng lượng cho vi điều khiển CH32V003: đưa chi
 
 - **Thức dậy chạy tiếp, giữ RAM:** CH32V003 thức từ cả Sleep lẫn Standby đều chạy tiếp lệnh ngay sau hàm ngủ, không reset về đầu `main()`. Clock hệ thống, clock ngoại vi, SysTick và chế độ SWIO được khôi phục như trước khi ngủ.
 - **Nhiều nguồn đánh thức cùng lúc:** nhiều chân (sườn xuống / lên / cả hai) cộng thêm hẹn giờ. Nguồn nào xảy ra trước thì chip thức trước.
-- **Hẹn giờ từ vài ms tới hàng giờ:** tự chia thành nhiều lần AWU (mỗi lần tối đa ~30 giây). Cấu hình được tính sẵn trong `powerConfigureWakeup()`, không tính lúc clock thấp. Hẹn giờ giữ LSI + AWU chạy suốt lúc ngủ: Standby tốn thêm **~1.2µA** so với chỉ thức bằng chân (đo trên bàn test).
+- **Hẹn giờ từ vài ms tới hàng giờ:** tự chia thành nhiều lần AWU (mỗi lần tối đa ~30 giây). Cấu hình được tính sẵn trong `powerConfigureWakeup()`, không tính lúc clock thấp, chỉ dùng phép tính 32 bit (không kéo thư viện chia 64 bit ~2.3KB của RV32EC). Hẹn giờ giữ LSI + AWU chạy suốt lúc ngủ: Standby tốn thêm **~1.2µA** so với chỉ thức bằng chân (đo trên bàn test).
 - **Không chiếm ngắt:** dùng sự kiện EXTI (WFE), `EXTI7_0_IRQHandler` vẫn để dành cho chương trình.
 
 ---
@@ -49,6 +49,7 @@ Các macro sau có giá trị mặc định, ghi đè được trong `include/sy
 | Macro | Mặc định | Ý nghĩa |
 | :-- | :-- | :-- |
 | `POWER_LSI_FREQUENCY_HZ` | `128000` | Tần số LSI để tính thời gian hẹn giờ. LSI lệch theo từng chip: bàn test đo được 109kHz, 112kHz, 123kHz (chip ngủ dài hơn yêu cầu 4–17%). Hiệu chỉnh: ngủ 10000ms, bấm giờ thực tế `T` ms, đặt `128000 * 10000 / T`. |
+| `POWER_ENABLE_TIMER` | `1` | `1` = có hẹn giờ tự thức (AWU). `0` = bỏ hẳn phần hẹn giờ để tiết kiệm flash (~570 byte trên dự án thật) cho dự án chỉ thức bằng chân: `timeoutMs` bị bỏ qua lúc chạy (không báo lỗi biên dịch vì là giá trị trong struct); nếu cũng không có chân nào thì `powerSleep()` / `powerStandby()` trả `0` như khi chưa khai báo nguồn. Đặt bằng `-D POWER_ENABLE_TIMER=0` hoặc trong `sys_config.h`. |
 | `POWER_SLEEP_DISABLE_SWD` | `1` | `1` = tắt SWD trong lúc ngủ để không rò dòng qua mạch nạp (tự khôi phục khi thức). Trong lúc ngủ, thư viện tự bật Pull-up nội cho PD1 (SWIO) nếu PD1 chưa được dùng làm GPIO: chân SWIO bỏ trống (không cắm mạch nạp) mà thả nổi sẽ làm chip bị đánh thức liên tục (đo: xung mỗi ~15ms, 11.5µA thay vì 10.1µA). Terminal SWIO có thể hiện vài ký tự rác quanh lúc ngủ; nếu cần log qua `printf` ngay sau khi thức, chờ ~50ms để mạch nạp đồng bộ lại. |
 
 > ⚠️ **Chân đánh thức:** mỗi số chân 0–7 chỉ dùng được cho một Port (VD: PC3 và PD3 dùng chung đường EXTI3). Thư viện tự bật điện trở kéo nội ngược chiều sườn: `FALLING` bật Pull-up, `RISING` / `CHANGE` bật Pull-down.
@@ -158,6 +159,12 @@ int main(void)
 | `POWER_WakeupTrigger_t` | `POWER_WAKEUP_FALLING`, `POWER_WAKEUP_RISING`, `POWER_WAKEUP_CHANGE` | Sườn tín hiệu đánh thức. |
 | `POWER_WakeupPin_t` | `uint8_t mcuPin`, `POWER_WakeupTrigger_t trigger` | Một chân đánh thức (`MCU_PIN<n>` hoặc chân chức năng). |
 | `POWER_WakeupConfiguration_t` | `const POWER_WakeupPin_t* pins`, `uint8_t pinCount`, `uint32_t timeoutMs` | Toàn bộ nguồn đánh thức. `timeoutMs = 0` = không hẹn giờ. |
+
+---
+
+## 🧪 Kiểm thử trên máy tính
+
+`test/host/run.sh` (cần `gcc`) biên dịch `src/ch32v003_power.c` với header thanh ghi giả lập, so cách tách hẹn giờ 32 bit với công thức 64 bit chuẩn trên ~5 triệu giá trị `timeoutMs` (kể cả `UINT32_MAX`), với nhiều giá trị `POWER_LSI_FREQUENCY_HZ`.
 
 ---
 
